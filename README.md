@@ -40,15 +40,7 @@ pip install -e .
 
 Windows 还需要 Apple 的 USB 驱动，安装 [Apple Devices](https://apps.microsoft.com/detail/9np83lwlpz9k)（Microsoft Store）或 iTunes 即可，无需运行它们。
 
-> **Windows 免编译安装提示**：pymobiledevice3 的 `lzfse` 与 `pyimg4` 依赖没有 Windows 预编译包，缺少 C 编译器时会安装失败。这两个只用于固件镜像解析，与模拟定位无关。在仓库目录下可执行以下命令跳过它们：
->
-> ```powershell
-> pip install --no-deps pymobiledevice3 ipsw_parser
-> pip install -r requirements-ci.txt
-> pip install -e . --no-deps
-> ```
->
-> 或先装 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) 后直接执行 `pip install -e .`。
+> **Windows 安装提示**：新版 `pymobiledevice3` 及其压缩依赖（`lzfse`、`pylzss` 等）已提供 Windows 预编译包，通常直接执行 `pip install` 即可完成安装；若在特殊环境遇到 C 扩展编译报错，安装 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) 后重试即可。
 
 ## 使用
 
