@@ -12,10 +12,11 @@ from ioslocgo.coords import (
     gcj02_to_wgs84,
     haversine_meters,
     to_wgs84,
+    validate_coords,
 )
 
-# 杭州余杭，项目最初的验证点
-HANGZHOU_GCJ = (30.36165, 119.973495)
+# 杭州西湖断桥（公开地标，GCJ-02）
+HANGZHOU_GCJ = (30.25915, 120.15145)
 # 东京，用于验证境外不加偏
 TOKYO = (35.6762, 139.6503)
 
@@ -106,10 +107,43 @@ class TestBd09Chain:
     """BD-09 经 GCJ-02 中转到 WGS-84。"""
 
     def test_bd09_offset_larger_than_gcj02(self) -> None:
-        point = (30.36790, 119.98005)
+        # 北京天安门（公开地标）
+        point = (39.908823, 116.397470)
         bd_offset = haversine_meters(*point, *bd09_to_wgs84(*point))
         gcj_offset = haversine_meters(*point, *gcj02_to_wgs84(*point))
         assert bd_offset > gcj_offset
+
+
+class TestValidateCoords:
+    """经纬度范围、非有限数与疑似写反校验。"""
+
+    def test_accepts_boundary_values(self) -> None:
+        assert validate_coords(90.0, 180.0) == (90.0, 180.0)
+        assert validate_coords(-90.0, -180.0) == (-90.0, -180.0)
+
+    @pytest.mark.parametrize(
+        "lat,lng",
+        [
+            (float("nan"), 120.0),
+            (30.0, float("inf")),
+            (float("-inf"), 120.0),
+        ],
+    )
+    def test_rejects_non_finite(self, lat: float, lng: float) -> None:
+        with pytest.raises(ValueError, match="有效数值"):
+            validate_coords(lat, lng)
+
+    def test_detects_swapped_lat_lng(self) -> None:
+        with pytest.raises(ValueError, match="写反"):
+            validate_coords(120.15145, 30.25915)
+
+    def test_rejects_out_of_range_latitude(self) -> None:
+        with pytest.raises(ValueError, match="纬度"):
+            validate_coords(195.0, 120.0)
+
+    def test_rejects_out_of_range_longitude(self) -> None:
+        with pytest.raises(ValueError, match="经度"):
+            validate_coords(30.0, 181.0)
 
 
 class TestHaversine:
@@ -128,6 +162,8 @@ class TestHaversine:
         assert haversine_meters(*a, *b) == pytest.approx(haversine_meters(*b, *a))
 
     def test_no_nan_for_antipodal(self) -> None:
-        """对径点不应因浮点误差产生 NaN。"""
+        """对径点及接近对径点不应因浮点误差产生 NaN 或 ValueError。"""
         d = haversine_meters(0.0, 0.0, 0.0, 180.0)
         assert not math.isnan(d)
+        near = haversine_meters(30.25915, 120.15145, -30.25915, -59.84855)
+        assert math.isfinite(near)

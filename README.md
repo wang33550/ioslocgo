@@ -23,14 +23,14 @@ iOS 模拟定位命令行工具，通过 Apple 官方调试通道（DVT）下发
 
 ## 安装
 
-需要 Python 3.10 以上。
+需要 Python 3.10 以上。目前通过 GitHub 仓库安装：
 
 ```bash
 pip install -U pymobiledevice3
-pip install ioslocgo
+pip install "git+https://github.com/wang33550/ioslocgo.git"
 ```
 
-或从源码安装：
+或克隆源码后以可编辑模式安装：
 
 ```bash
 git clone https://github.com/wang33550/ioslocgo
@@ -40,7 +40,15 @@ pip install -e .
 
 Windows 还需要 Apple 的 USB 驱动，安装 [Apple Devices](https://apps.microsoft.com/detail/9np83lwlpz9k)（Microsoft Store）或 iTunes 即可，无需运行它们。
 
-> **Windows 安装提示**：pymobiledevice3 的 `lzfse` 与 `pyimg4` 依赖没有 Windows 预编译包，缺少 C 编译器时会安装失败。这两个只用于固件镜像解析，与模拟定位无关。可用 `pip install --no-deps pymobiledevice3` 跳过，或先装 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)。
+> **Windows 免编译安装提示**：pymobiledevice3 的 `lzfse` 与 `pyimg4` 依赖没有 Windows 预编译包，缺少 C 编译器时会安装失败。这两个只用于固件镜像解析，与模拟定位无关。在仓库目录下可执行以下命令跳过它们：
+>
+> ```powershell
+> pip install --no-deps pymobiledevice3 ipsw_parser
+> pip install -r requirements-ci.txt
+> pip install -e . --no-deps
+> ```
+>
+> 或先装 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) 后直接执行 `pip install -e .`。
 
 ## 使用
 
@@ -64,18 +72,23 @@ ioslocgo doctor
 ### 第二步，下发坐标
 
 ```bash
-ioslocgo set 30.36165 119.973495 --source gcj02
+ioslocgo set 30.259150 120.151450 --source gcj02
+# 也支持直接粘贴逗号分隔的坐标：
+ioslocgo set 30.259150,120.151450 --source gcj02
 ```
 
 ```
-坐标系转换：GCJ02 30.361650, 119.973495  ->  WGS-84 30.364185, 119.968880（偏移 525 米）
+坐标系转换：GCJ02 30.259150, 120.151450  ->  WGS-84 30.261466, 120.146733（偏移 521 米）
+正在连接设备并建立隧道...
 
-已下发模拟定位：30.364185, 119.968880
+已下发模拟定位：30.261466, 120.146733
 按 Ctrl+C 停止。保持本进程运行，退出后设备将恢复真实定位。
 ```
 
 隧道在进程内自动建立，**无需管理员权限**，也不必手动复制 RSD 地址。工具使用
 pymobiledevice3 的纯 Python 用户态网络栈，不创建系统级虚拟网卡。
+
+多台设备同时连接时，可通过 `--udid <UDID>` 指定目标设备（`doctor`、`set`、`play`、`clear`、`enable-devmode` 均支持该参数）。
 
 `--source` 的取值：
 
@@ -105,17 +118,17 @@ sudo python -m pymobiledevice3 lockdown start-tunnel
 窗口中会输出 `RSD Address` 与 `RSD Port`，**保持该窗口不要关闭**，然后：
 
 ```bash
-ioslocgo set 30.36165 119.973495 --source gcj02 --rsd "fd13:d8fb:3cd1::1 61051"
+ioslocgo set 30.259150 120.151450 --source gcj02 --rsd "fd13:d8fb:3cd1::1 61051"
 ```
 
 ### 其他命令
 
 ```bash
 # 仅转换坐标，不连接设备
-ioslocgo convert 30.36165 119.973495 --source gcj02
+ioslocgo convert 30.259150 120.151450 --source gcj02
 
-# 按 GPX 轨迹连续移动
-ioslocgo play route.gpx
+# 按 GPX 轨迹连续移动（支持通过 --source 指定国内坐标系 GPX，默认 wgs84）
+ioslocgo play route.gpx --source gcj02
 
 # 清除模拟定位
 ioslocgo clear

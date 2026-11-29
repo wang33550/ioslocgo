@@ -105,8 +105,8 @@ def check_apple_service() -> CheckResult:
     )
 
 
-async def check_device() -> tuple[CheckResult, dict | None]:
-    """列举 USB 上的 iOS 设备，返回检查结果与第一台设备的信息。"""
+async def check_device(serial: str | None = None) -> tuple[CheckResult, dict | None]:
+    """列举 USB 上的 iOS 设备，返回检查结果与目标设备的信息。"""
     name = "设备连接"
     try:
         from pymobiledevice3.lockdown import create_using_usbmux
@@ -147,16 +147,32 @@ async def check_device() -> tuple[CheckResult, dict | None]:
             None,
         )
 
-    dev = devices[0]
+    if serial is not None:
+        matched = [d for d in devices if d.serial == serial]
+        if not matched:
+            found = "\n".join(f"  - {d.serial}" for d in devices)
+            return (
+                CheckResult(
+                    name,
+                    Status.FAIL,
+                    f"未找到指定 UDID 的设备：{serial}",
+                    f"当前已连接的设备 UDID：\n{found}\n请核对后重新传入 --udid。",
+                ),
+                None,
+            )
+        dev = matched[0]
+    else:
+        dev = devices[0]
+
     try:
-        lockdown = await create_using_usbmux(serial=dev.serial)
-        short = lockdown.short_info
-        info = {
-            "udid": dev.serial,
-            "name": short.get("DeviceName", "?"),
-            "product": short.get("ProductType", "?"),
-            "version": short.get("ProductVersion", "?"),
-        }
+        async with await create_using_usbmux(serial=dev.serial) as lockdown:
+            short = lockdown.short_info
+            info = {
+                "udid": dev.serial,
+                "name": short.get("DeviceName", "?"),
+                "product": short.get("ProductType", "?"),
+                "version": short.get("ProductVersion", "?"),
+            }
     except Exception as exc:
         return (
             CheckResult(
@@ -168,7 +184,9 @@ async def check_device() -> tuple[CheckResult, dict | None]:
             None,
         )
 
-    extra = f"，共 {len(devices)} 台，使用第一台" if len(devices) > 1 else ""
+    extra = ""
+    if serial is None and len(devices) > 1:
+        extra = f"，共 {len(devices)} 台，使用第一台（可用 --udid 指定）"
     return (
         CheckResult(
             name,
@@ -179,7 +197,9 @@ async def check_device() -> tuple[CheckResult, dict | None]:
     )
 
 
-async def check_developer_mode(version: str | None = None) -> CheckResult:
+async def check_developer_mode(
+    version: str | None = None, serial: str | None = None
+) -> CheckResult:
     """检查开发者模式开关。
 
     iOS 16 起，调试类服务必须在开发者模式开启后才可访问。此开关只能在
@@ -187,6 +207,7 @@ async def check_developer_mode(version: str | None = None) -> CheckResult:
 
     Args:
         version: 已知的系统版本号，省去一次握手。为 None 时自行读取。
+        serial: 目标设备 UDID，为 None 时使用默认设备。
     """
     name = "开发者模式"
     try:
@@ -195,24 +216,22 @@ async def check_developer_mode(version: str | None = None) -> CheckResult:
         return CheckResult(name, Status.SKIP, "pymobiledevice3 未安装")
 
     try:
-        lockdown = await create_using_usbmux()
-        ver = version or str(lockdown.product_version)
-        major = int(ver.split(".")[0])
+        async with await create_using_usbmux(serial=serial) as lockdown:
+            ver = version or str(lockdown.product_version)
+            major = int(ver.split(".")[0])
+            if major < 16:
+                return CheckResult(name, Status.SKIP, f"iOS {ver} 无此开关")
+            try:
+                enabled = await lockdown.get_developer_mode_status()
+            except Exception as exc:
+                return CheckResult(
+                    name,
+                    Status.FAIL,
+                    f"查询失败：{exc}",
+                    "确认设备已解锁且已信任本机。",
+                )
     except Exception as exc:
         return CheckResult(name, Status.FAIL, f"无法读取设备信息：{exc}")
-
-    if major < 16:
-        return CheckResult(name, Status.SKIP, f"iOS {ver} 无此开关")
-
-    try:
-        enabled = await lockdown.get_developer_mode_status()
-    except Exception as exc:
-        return CheckResult(
-            name,
-            Status.FAIL,
-            f"查询失败：{exc}",
-            "确认设备已解锁且已信任本机。",
-        )
 
     if enabled:
         return CheckResult(name, Status.OK, "已开启")
@@ -226,7 +245,7 @@ async def check_developer_mode(version: str | None = None) -> CheckResult:
     )
 
 
-async def run_all_checks_async() -> list[CheckResult]:
+async def run_all_checks_async(serial: str | None = None) -> list[CheckResult]:
     """按依赖顺序执行全部检查。
 
     前序项失败时跳过后续项，避免把同一个根因报成多条错误。
@@ -241,16 +260,19 @@ async def run_all_checks_async() -> list[CheckResult]:
         results.append(CheckResult("开发者模式", Status.SKIP, skipped))
         return results
 
-    device, info = await check_device()
+    device, info = await check_device(serial=serial)
     results.append(device)
     if not device.ok:
         results.append(CheckResult("开发者模式", Status.SKIP, skipped))
         return results
 
-    results.append(await check_developer_mode(info["version"] if info else None))
+    target_serial = info["udid"] if info else serial
+    results.append(
+        await check_developer_mode(info["version"] if info else None, serial=target_serial)
+    )
     return results
 
 
-def run_all_checks() -> list[CheckResult]:
+def run_all_checks(serial: str | None = None) -> list[CheckResult]:
     """run_all_checks_async 的同步封装。"""
-    return asyncio.run(run_all_checks_async())
+    return asyncio.run(run_all_checks_async(serial=serial))

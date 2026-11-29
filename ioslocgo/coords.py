@@ -25,6 +25,7 @@ __all__ = [
     "gcj02_to_wgs84",
     "haversine_meters",
     "to_wgs84",
+    "validate_coords",
 ]
 
 # 克拉索夫斯基椭球长半轴，GCJ-02 加偏算法沿用此参数
@@ -128,6 +129,27 @@ def bd09_to_wgs84(lat: float, lng: float) -> tuple[float, float]:
     return gcj02_to_wgs84(gcj_lat, gcj_lng)
 
 
+def validate_coords(lat: float, lng: float) -> tuple[float, float]:
+    """校验经纬度是否合法。
+
+    Raises:
+        ValueError: 坐标包含 NaN/无穷大或超出有效范围。若疑似经纬度写反，
+            给出明确提示。
+    """
+    if not (math.isfinite(lat) and math.isfinite(lng)):
+        raise ValueError("坐标必须为有效数值，不能是 NaN 或无穷大")
+    if not (-90.0 <= lat <= 90.0):
+        if -90.0 <= lng <= 90.0 and -180.0 <= lat <= 180.0:
+            raise ValueError(
+                f"纬度 {lat} 超出 [-90, 90] 范围。注意高德/百度等地图复制的坐标"
+                "常为「经度,纬度」顺序，请检查是否写反（本工具参数顺序为：纬度 经度）。"
+            )
+        raise ValueError(f"纬度 {lat} 超出 [-90, 90] 范围")
+    if not (-180.0 <= lng <= 180.0):
+        raise ValueError(f"经度 {lng} 超出 [-180, 180] 范围")
+    return lat, lng
+
+
 def to_wgs84(lat: float, lng: float, source: str) -> tuple[float, float]:
     """把任意支持的坐标系转成 WGS-84。
 
@@ -137,8 +159,9 @@ def to_wgs84(lat: float, lng: float, source: str) -> tuple[float, float]:
         source: 源坐标系，取值见 SUPPORTED_SYSTEMS。
 
     Raises:
-        ValueError: 坐标系名称不支持。
+        ValueError: 坐标非法或坐标系名称不支持。
     """
+    validate_coords(lat, lng)
     key = source.strip().lower()
     if key == "wgs84":
         return lat, lng
@@ -158,4 +181,5 @@ def haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> floa
     d_phi = p2 - p1
     d_lambda = math.radians(lng2 - lng1)
     a = math.sin(d_phi / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(d_lambda / 2) ** 2
+    a = min(1.0, max(0.0, a))
     return 2 * r * math.asin(math.sqrt(a))

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ioslocgo"
-version = "0.1.0"
+version = "0.2.0"
 description = "iOS 模拟定位命令行工具，内置国内坐标系转换与 Windows 环境自检"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -44,7 +44,7 @@ packages = ["ioslocgo"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q"
+addopts = "-q -p no:xonsh"
 
 [tool.ruff]
 line-length = 100
