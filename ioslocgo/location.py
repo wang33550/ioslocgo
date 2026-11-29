@@ -12,7 +12,7 @@ import asyncio
 import contextlib
 import random
 import xml.etree.ElementTree as ET
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +25,7 @@ __all__ = [
     "clear_location",
     "hold_location",
     "load_gpx_points",
+    "mount_ddi",
     "play_gpx",
     "set_location_once",
 ]
@@ -161,13 +162,111 @@ async def _location_service(
     async with _rsd_session(rsd, serial=serial) as service:
         try:
             async with DvtProvider(service) as dvt, LocationSimulation(dvt) as sim:
-                yield sim
+                dtx = getattr(dvt, "dtx", None)
+                wait_disc = getattr(dtx, "wait_disconnected", None)
+                if callable(wait_disc):
+                    with contextlib.suppress(Exception):
+                        sim._wait_disconnected = wait_disc
+                try:
+                    yield sim
+                finally:
+                    with contextlib.suppress(Exception):
+                        delattr(sim, "_wait_disconnected")
         except TunnelError:
             raise
         except Exception as exc:
             raise TunnelError(
                 f"打开 DVT 通道失败：{exc}\n"
-                "常见原因：开发者模式未开启、设备已锁屏、隧道与当前设备不匹配。"
+                "常见原因：开发者模式未开启、开发者镜像未挂载（执行 ioslocgo mount）、"
+                "设备已锁屏、隧道与当前设备不匹配。"
+            ) from exc
+
+
+async def _wait_stop_or_disconnect(
+    waiter: asyncio.Event,
+    wait_disconnected: Callable[[], Awaitable[None]] | None,
+    timeout: float | None = None,
+) -> bool:
+    """等待停止信号或底层连接断开。
+
+    返回 ``True`` 表示停止信号已置位，返回 ``False`` 表示超时继续。
+    若在用户停止前检测到连接断开，立即抛出 :class:`TunnelError`。
+    """
+    if waiter.is_set():
+        return True
+    if wait_disconnected is None:
+        if timeout is None:
+            await waiter.wait()
+            return True
+        try:
+            await asyncio.wait_for(waiter.wait(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
+    stop_task = asyncio.create_task(waiter.wait())
+    disc_task = asyncio.create_task(wait_disconnected())
+    try:
+        done, pending = await asyncio.wait(
+            {stop_task, disc_task},
+            timeout=timeout,
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+        if stop_task in done or waiter.is_set():
+            return True
+        if disc_task in done:
+            # 确认读取到可能的异常避免未检索告警
+            with contextlib.suppress(Exception):
+                disc_task.result()
+            raise TunnelError(
+                "设备连接或隧道已断开，模拟定位已失效。请检查数据线与设备状态后重新执行。"
+            )
+        return False
+    except asyncio.CancelledError:
+        for task in (stop_task, disc_task):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(stop_task, disc_task, return_exceptions=True)
+        raise
+
+
+async def mount_ddi(
+    rsd: RsdAddress | None = None, *, serial: str | None = None
+) -> bool:
+    """自动下载并挂载开发者镜像（Developer Disk Image）。
+
+    Returns:
+        ``True`` 表示本次新挂载成功；``False`` 表示镜像早已处于挂载状态。
+
+    Raises:
+        TunnelError: 依赖缺失或挂载失败。
+    """
+    try:
+        from pymobiledevice3.exceptions import AlreadyMountedError
+        from pymobiledevice3.services.mobile_image_mounter import auto_mount
+    except ImportError as exc:
+        raise TunnelError(
+            f"pymobiledevice3 镜像挂载模块导入失败：{exc.name or exc}"
+        ) from exc
+
+    async with _rsd_session(rsd, serial=serial) as service:
+        try:
+            await auto_mount(service)
+            return True
+        except AlreadyMountedError:
+            return False
+        except TunnelError:
+            raise
+        except Exception as exc:
+            raise TunnelError(
+                f"挂载开发者镜像失败：{exc}\n"
+                "常见原因：开发者模式未开启、设备已锁屏，"
+                "或首次挂载时网络无法访问 Apple / 镜像仓库。"
             ) from exc
 
 
@@ -192,15 +291,19 @@ async def hold_location(
         on_ready: 首次成功下发坐标后的回调。
 
     Raises:
-        TunnelError: 隧道不可用或 DVT 通道打开失败。
+        TunnelError: 隧道不可用、DVT 通道打开失败或中途断连。
     """
     async with _location_service(rsd, serial=serial) as sim:
         await sim.set(latitude, longitude)
         if on_ready is not None:
             on_ready()
         waiter = stop or asyncio.Event()
-        # 通道必须保持打开，坐标才持续生效
-        await waiter.wait()
+        wait_disconnected = getattr(sim, "_wait_disconnected", None)
+        # 通道必须保持打开，坐标才持续生效；同时监听意外断线
+        await _wait_stop_or_disconnect(waiter, wait_disconnected)
+        if waiter.is_set():
+            with contextlib.suppress(Exception):
+                await sim.clear()
 
 
 async def set_location_once(
@@ -241,6 +344,7 @@ async def play_gpx(
     source: str = "wgs84",
     serial: str | None = None,
     on_ready: Callable[[], None] | None = None,
+    on_progress: Callable[[int, int, float, float], None] | None = None,
 ) -> None:
     """按 GPX 轨迹连续移动，用于模拟行进路线。
 
@@ -253,6 +357,7 @@ async def play_gpx(
         source: GPX 文件内坐标所属坐标系，默认 ``wgs84``。
         serial: 目标设备 UDID，仅用户态隧道路径生效。
         on_ready: 首个轨迹点成功下发后的回调。
+        on_progress: 每个轨迹点下发后的回调，参数为 ``(当前序号, 总点数, 纬度, 经度)``。
     """
     if randomness < 0:
         raise ValueError("randomness 不能为负数")
@@ -261,28 +366,33 @@ async def play_gpx(
     points = [
         (to_wgs84(pt.latitude, pt.longitude, source), pt.time) for pt in raw_points
     ]
+    total = len(points)
     waiter = stop or asyncio.Event()
 
     async with _location_service(rsd, serial=serial) as sim:
+        wait_disconnected = getattr(sim, "_wait_disconnected", None)
         prev_time: datetime | None = None
         for idx, ((lat, lng), pt_time) in enumerate(points):
             if waiter.is_set():
-                return
+                break
             if idx > 0 and prev_time is not None and pt_time is not None and not disable_sleep:
                 delay = (pt_time - prev_time).total_seconds()
                 if delay >= 0:
                     if randomness > 0:
                         delay = max(0.0, delay + random.uniform(-randomness, randomness))
-                    if delay > 0:
-                        try:
-                            await asyncio.wait_for(waiter.wait(), timeout=delay)
-                            return
-                        except asyncio.TimeoutError:
-                            pass
+                    if delay > 0 and await _wait_stop_or_disconnect(
+                        waiter, wait_disconnected, timeout=delay
+                    ):
+                        break
             prev_time = pt_time
             await sim.set(lat, lng)
             if idx == 0 and on_ready is not None:
                 on_ready()
+            if on_progress is not None:
+                on_progress(idx + 1, total, lat, lng)
 
         if not waiter.is_set():
-            await waiter.wait()
+            await _wait_stop_or_disconnect(waiter, wait_disconnected)
+        if waiter.is_set():
+            with contextlib.suppress(Exception):
+                await sim.clear()

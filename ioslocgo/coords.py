@@ -142,7 +142,8 @@ def validate_coords(lat: float, lng: float) -> tuple[float, float]:
         if -90.0 <= lng <= 90.0 and -180.0 <= lat <= 180.0:
             raise ValueError(
                 f"纬度 {lat} 超出 [-90, 90] 范围。注意高德/百度等地图复制的坐标"
-                "常为「经度,纬度」顺序，请检查是否写反（本工具参数顺序为：纬度 经度）。"
+                "常为「经度,纬度」顺序，请检查是否写反"
+                "（本工具默认参数顺序为：纬度 经度，或加上 --lnglat 参数）。"
             )
         raise ValueError(f"纬度 {lat} 超出 [-90, 90] 范围")
     if not (-180.0 <= lng <= 180.0):

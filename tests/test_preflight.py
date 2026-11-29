@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from ioslocgo import preflight
-from ioslocgo.preflight import Status
+from ioslocgo.preflight import CheckResult, Status
 
 
 class _FakeLockdown:
@@ -37,6 +37,25 @@ class _FakeLockdown:
         if self._devmode_exc is not None:
             raise self._devmode_exc
         return self._devmode
+
+
+class _FakeMounter:
+    def __init__(self, *, mounted: bool = True, exc: Exception | None = None) -> None:
+        self._mounted = mounted
+        self._exc = exc
+        self.seen_types: list[str] = []
+
+    async def __aenter__(self) -> _FakeMounter:
+        return self
+
+    async def __aexit__(self, *args) -> None:
+        return None
+
+    async def is_image_mounted(self, image_type: str) -> bool:
+        self.seen_types.append(image_type)
+        if self._exc is not None:
+            raise self._exc
+        return self._mounted
 
 
 class TestCheckAppleService:
@@ -166,7 +185,9 @@ class TestCheckDevice:
         self._install_fake_pmd3(monkeypatch, devices=devices, lockdown_factory=factory)
 
         res_default, _ = asyncio.run(preflight.check_device())
-        assert "--udid" in res_default.detail
+        assert "使用第一台" in res_default.detail
+        assert "ioslocgo devices" in res_default.hint
+        assert "UDID-A" in res_default.hint and "UDID-B" in res_default.hint
         assert seen_serials[-1] == "UDID-A"
 
         res_picked, info_picked = asyncio.run(preflight.check_device(serial="UDID-B"))
@@ -178,6 +199,55 @@ class TestCheckDevice:
         assert res_missing.status is Status.FAIL
         assert "UDID-A" in res_missing.hint and "UDID-B" in res_missing.hint
         assert info_missing is None
+
+    def test_ios16_rejected_with_guidance(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        def factory(_serial: str | None) -> _FakeLockdown:
+            return _FakeLockdown(
+                short_info={
+                    "DeviceName": "Old iPhone",
+                    "ProductType": "iPhone14,5",
+                    "ProductVersion": "16.7",
+                }
+            )
+
+        self._install_fake_pmd3(
+            monkeypatch,
+            devices=[SimpleNamespace(serial="UDID-16")],
+            lockdown_factory=factory,
+        )
+        res, info = asyncio.run(preflight.check_device())
+        assert res.status is Status.FAIL
+        assert "低于 iOS 17" in res.detail
+        assert "simulate-location" in res.hint
+        assert info is None
+
+    def test_list_connected_devices_tolerates_unpaired(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        def factory(serial: str | None) -> _FakeLockdown:
+            if serial == "UDID-LOCKED":
+                raise RuntimeError("locked")
+            return _FakeLockdown(
+                short_info={
+                    "DeviceName": "Phone-1",
+                    "ProductType": "iPhone15,4",
+                    "ProductVersion": "27.0",
+                }
+            )
+
+        self._install_fake_pmd3(
+            monkeypatch,
+            devices=[
+                SimpleNamespace(serial="UDID-OK"),
+                SimpleNamespace(serial="UDID-LOCKED"),
+            ],
+            lockdown_factory=factory,
+        )
+        items = asyncio.run(preflight.list_connected_devices())
+        assert len(items) == 2
+        assert items[0].name == "Phone-1"
+        assert items[1].udid == "UDID-LOCKED"
+        assert items[1].name == "?"
 
     def test_handshake_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
         def factory(_serial: str | None) -> _FakeLockdown:
@@ -247,9 +317,14 @@ class TestCheckDeveloperModeAndFlow:
             lambda: preflight.CheckResult("Apple 驱动服务", Status.FAIL, "未运行"),
         )
         results = asyncio.run(preflight.run_all_checks_async())
-        assert [r.status for r in results] == [Status.FAIL, Status.SKIP, Status.SKIP]
+        assert [r.status for r in results] == [
+            Status.FAIL,
+            Status.SKIP,
+            Status.SKIP,
+            Status.SKIP,
+        ]
 
-    def test_run_all_passes_selected_udid_to_devmode(
+    def test_run_all_passes_selected_udid_to_devmode_and_ddi(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
@@ -269,15 +344,90 @@ class TestCheckDeveloperModeAndFlow:
                 },
             )
 
-        seen: list[tuple[str | None, str | None]] = []
+        seen_devmode: list[tuple[str | None, str | None]] = []
+        seen_ddi: list[tuple[str | None, str | None]] = []
 
         async def fake_check_devmode(version: str | None = None, serial: str | None = None):
-            seen.append((version, serial))
+            seen_devmode.append((version, serial))
             return preflight.CheckResult("开发者模式", Status.OK, "已开启")
+
+        async def fake_check_ddi(version: str | None = None, serial: str | None = None):
+            seen_ddi.append((version, serial))
+            return preflight.CheckResult("开发者镜像", Status.OK, "已挂载")
 
         monkeypatch.setattr(preflight, "check_device", fake_check_device)
         monkeypatch.setattr(preflight, "check_developer_mode", fake_check_devmode)
+        monkeypatch.setattr(preflight, "check_ddi", fake_check_ddi)
 
         results = asyncio.run(preflight.run_all_checks_async(serial="UDID-PICKED"))
+        assert len(results) == 4
         assert all(r.status is Status.OK for r in results)
-        assert seen == [("27.0", "UDID-PICKED")]
+        assert seen_devmode == [("27.0", "UDID-PICKED")]
+        assert seen_ddi == [("27.0", "UDID-PICKED")]
+
+
+class TestCheckDdiAndRedaction:
+    def _install_ddi_modules(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        mounted: bool = True,
+        exc: Exception | None = None,
+    ) -> _FakeMounter:
+        client = _FakeLockdown(version="27.0")
+        mounter = _FakeMounter(mounted=mounted, exc=exc)
+
+        async def fake_create(serial: str | None = None):
+            return client
+
+        monkeypatch.setitem(
+            sys.modules,
+            "pymobiledevice3.lockdown",
+            SimpleNamespace(create_using_usbmux=fake_create),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "pymobiledevice3.services.mobile_image_mounter",
+            SimpleNamespace(
+                MobileImageMounterService=lambda _lockdown: mounter,
+                image_type_for_device=lambda _lockdown: "Personalized",
+            ),
+        )
+        return mounter
+
+    def test_ddi_mounted_ok(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        mounter = self._install_ddi_modules(monkeypatch, mounted=True)
+        res = asyncio.run(preflight.check_ddi(serial="UDID-1"))
+        assert res.status is Status.OK
+        assert mounter.seen_types == ["Personalized"]
+
+    def test_ddi_not_mounted_suggests_mount(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._install_ddi_modules(monkeypatch, mounted=False)
+        res = asyncio.run(preflight.check_ddi())
+        assert res.status is Status.FAIL
+        assert "ioslocgo mount" in res.hint
+
+    def test_ddi_error_returns_fail(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self._install_ddi_modules(monkeypatch, exc=RuntimeError("boom"))
+        res = asyncio.run(preflight.check_ddi())
+        assert res.status is Status.FAIL
+        assert "查询失败" in res.detail
+
+    def test_redact_results_hides_device_name_and_udid(self) -> None:
+        items = [
+            CheckResult(
+                "设备连接",
+                Status.OK,
+                "张三的iPhone / iPhone15,4 / iOS 27.0",
+                "  - 00001111-000A1111A1A11A1E",
+            ),
+        ]
+        redacted = preflight.redact_results(items)
+        assert "张三" not in redacted[0].detail
+        assert redacted[0].detail.startswith("<已隐藏> / iPhone15,4")
+        assert "00001111" not in redacted[0].hint
+        assert "<UDID>" in redacted[0].hint
+
+    def test_collect_env_summary_keys(self) -> None:
+        summary = preflight.collect_env_summary()
+        assert {"ioslocgo", "python", "os", "pymobiledevice3"} <= set(summary)

@@ -56,10 +56,11 @@ ioslocgo doctor
 [  OK  ] Apple 驱动服务：运行中
 [  OK  ] 设备连接：iPhone / iPhone15,4 / iOS 27.0
 [  OK  ] 开发者模式：已开启
+[  OK  ] 开发者镜像：已挂载
 ------------------------------------------------------------
 ```
 
-任何一项失败都会附带具体修复步骤。
+任何一项失败都会附带具体修复步骤。向项目提交 Issue 反馈问题时，可使用 `ioslocgo doctor --redact` 自动隐藏设备名称与 UDID 并附带环境摘要。
 
 ### 第二步，下发坐标
 
@@ -67,6 +68,8 @@ ioslocgo doctor
 ioslocgo set 30.259150 120.151450 --source gcj02
 # 也支持直接粘贴逗号分隔的坐标：
 ioslocgo set 30.259150,120.151450 --source gcj02
+# 从高德/百度拾取器复制的是「经度,纬度」时，加上 --lnglat：
+ioslocgo set 120.151450,30.259150 --lnglat --source gcj02
 ```
 
 ```
@@ -80,7 +83,7 @@ ioslocgo set 30.259150,120.151450 --source gcj02
 隧道在进程内自动建立，**无需管理员权限**，也不必手动复制 RSD 地址。工具使用
 pymobiledevice3 的纯 Python 用户态网络栈，不创建系统级虚拟网卡。
 
-多台设备同时连接时，可通过 `--udid <UDID>` 指定目标设备（`doctor`、`set`、`play`、`clear`、`enable-devmode` 均支持该参数）。
+多台设备同时连接时，可通过 `ioslocgo devices` 查看设备列表与 UDID，再用 `--udid <UDID>` 指定目标设备（`doctor`、`mount`、`set`、`play`、`clear`、`enable-devmode` 均支持该参数）。
 
 `--source` 的取值：
 
@@ -116,7 +119,16 @@ ioslocgo set 30.259150 120.151450 --source gcj02 --rsd "fd13:d8fb:3cd1::1 61051"
 ### 其他命令
 
 ```bash
-# 仅转换坐标，不连接设备
+# 列举已连接的设备与 UDID
+ioslocgo devices
+
+# 挂载开发者镜像（DDI，首次下发坐标或设备重启后如提示未挂载可执行）
+ioslocgo mount
+
+# 脱敏自检（提交 Issue 时推荐粘贴此输出）
+ioslocgo doctor --redact
+
+# 仅转换坐标，不连接设备（同样支持 --lnglat）
 ioslocgo convert 30.259150 120.151450 --source gcj02
 
 # 按 GPX 轨迹连续移动（支持通过 --source 指定国内坐标系 GPX，默认 wgs84）
@@ -162,6 +174,14 @@ net start "Apple Mobile Device Service"
 **`未检测到设备`**
 
 重新插拔数据线，保持手机解锁，在弹出的「信任此电脑」上点信任并输入密码。
+
+**`开发者镜像：未挂载` 或提示 `打开 DVT 通道失败`**
+
+手机重启后开发者镜像会被卸载。执行 `ioslocgo mount` 即可自动下载并挂载（首次挂载需要联网）。
+
+**如何反馈报错或提 Issue？**
+
+先运行 `ioslocgo doctor --redact` 获取脱敏后的环境信息与检查结果，在 GitHub Issues 中按模板填写并粘贴该输出即可（切勿粘贴真实 UDID 与个人真实定位坐标）。
 
 **微信小程序里定位没生效**
 

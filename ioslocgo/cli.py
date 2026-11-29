@@ -13,8 +13,20 @@ from pathlib import Path
 
 from . import __version__
 from .coords import SUPPORTED_SYSTEMS, haversine_meters, to_wgs84
-from .location import clear_location, hold_location, load_gpx_points, play_gpx
-from .preflight import Status, run_all_checks
+from .location import (
+    clear_location,
+    hold_location,
+    load_gpx_points,
+    mount_ddi,
+    play_gpx,
+)
+from .preflight import (
+    Status,
+    collect_env_summary,
+    list_connected_devices,
+    redact_results,
+    run_all_checks,
+)
 from .tunnel import RsdAddress, TunnelError, elevate_hint, parse_tunnel_output
 
 _MARKS = {Status.OK: "[  OK  ]", Status.FAIL: "[ 失败 ]", Status.SKIP: "[ 跳过 ]"}
@@ -148,12 +160,15 @@ def _resolve_rsd(args: argparse.Namespace) -> RsdAddress | None:
 
 def _convert(args: argparse.Namespace) -> tuple[float, float]:
     """按来源坐标系转换成 WGS-84，并打印偏移量。"""
-    lat, lng = to_wgs84(args.latitude, args.longitude, args.source)
+    raw_lat, raw_lng = args.latitude, args.longitude
+    if getattr(args, "lnglat", False):
+        raw_lat, raw_lng = raw_lng, raw_lat
+    lat, lng = to_wgs84(raw_lat, raw_lng, args.source)
     if args.source.lower() != "wgs84":
-        offset = haversine_meters(args.latitude, args.longitude, lat, lng)
+        offset = haversine_meters(raw_lat, raw_lng, lat, lng)
         print(
             f"坐标系转换：{args.source.upper()} "
-            f"{args.latitude:.6f}, {args.longitude:.6f}"
+            f"{raw_lat:.6f}, {raw_lng:.6f}"
             f"  ->  WGS-84 {lat:.6f}, {lng:.6f}（偏移 {offset:.0f} 米）"
         )
     else:
@@ -203,7 +218,17 @@ async def _run_until_interrupt(
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
-    if not _print_checks(run_all_checks(serial=args.udid)):
+    results = run_all_checks(serial=args.udid)
+    if args.redact:
+        summary = collect_env_summary()
+        print("环境摘要（已脱敏，可直接贴入 GitHub Issue）")
+        print(
+            f"  ioslocgo {summary['ioslocgo']} | Python {summary['python']} | "
+            f"{summary['os']} | pymobiledevice3 {summary['pymobiledevice3']}"
+        )
+        results = redact_results(results)
+
+    if not _print_checks(results):
         print("请按上方指引修复后重试。")
         return 1
 
@@ -212,6 +237,49 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print("\n隧道会在进程内自动建立，无需管理员权限。")
     print("若设备系统低于 iOS 17.4，用户态隧道不可用，需手动建立提权隧道：\n")
     print(elevate_hint())
+    return 0
+
+
+def cmd_devices(args: argparse.Namespace) -> int:
+    del args
+    try:
+        devices = asyncio.run(list_connected_devices())
+    except ImportError:
+        print(
+            "错误：pymobiledevice3 未安装，请执行 pip install -U pymobiledevice3",
+            file=sys.stderr,
+        )
+        return 1
+    except Exception as exc:
+        print(f"错误：无法列举设备（{exc}）。请先运行 ioslocgo doctor 排查驱动。", file=sys.stderr)
+        return 1
+
+    if not devices:
+        print("未检测到已连接的 iOS 设备。请检查数据线并确认已点「信任此电脑」。", file=sys.stderr)
+        return 1
+
+    print(f"已连接设备（共 {len(devices)} 台）：")
+    print("-" * 72)
+    for idx, dev in enumerate(devices, start=1):
+        print(f"  [{idx}] {dev.name} / {dev.product} / iOS {dev.version}")
+        print(f"      UDID: {dev.udid}")
+    print("-" * 72)
+    print("提示：多台设备时可在命令后加 --udid <UDID> 指定目标设备。")
+    return 0
+
+
+def cmd_mount(args: argparse.Namespace) -> int:
+    rsd = _resolve_rsd(args)
+    print("正在连接设备并检查/挂载开发者镜像...")
+    try:
+        mounted_now = asyncio.run(mount_ddi(rsd, serial=args.udid))
+    except TunnelError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+    if mounted_now:
+        print("开发者镜像挂载成功。")
+    else:
+        print("开发者镜像已挂载，无需重复操作。")
     return 0
 
 
@@ -252,6 +320,12 @@ def cmd_play(args: argparse.Namespace) -> int:
         print("自检未通过。确认无误可加 --skip-check 跳过。")
         return 1
     rsd = _resolve_rsd(args)
+
+    def on_progress(idx: int, total: int, lat: float, lng: float) -> None:
+        print(f"  [{idx}/{total}] {lat:.6f}, {lng:.6f}")
+        if idx == total:
+            print("轨迹播放完毕，正在保持终点定位，按 Ctrl+C 停止。")
+
     return asyncio.run(
         _run_until_interrupt(
             lambda stop, on_ready: play_gpx(
@@ -263,6 +337,7 @@ def cmd_play(args: argparse.Namespace) -> int:
                 source=args.source,
                 serial=args.udid,
                 on_ready=on_ready,
+                on_progress=on_progress,
             ),
             f"开始播放轨迹：{path.name}",
         )
@@ -351,17 +426,35 @@ def build_parser() -> argparse.ArgumentParser:
         )
 
     p = sub.add_parser("doctor", help="环境自检")
+    p.add_argument(
+        "--redact",
+        action="store_true",
+        help="脱敏输出（隐藏设备名与 UDID，并附带环境摘要，便于提交 Issue）",
+    )
     add_udid(p)
     p.set_defaults(func=cmd_doctor)
 
+    p = sub.add_parser("devices", help="列举已连接的 USB 设备与 UDID")
+    p.set_defaults(func=cmd_devices)
+
+    p = sub.add_parser("mount", help="自动下载并挂载开发者镜像（DDI）")
+    add_udid(p)
+    add_rsd(p)
+    p.set_defaults(func=cmd_mount)
+
     p = sub.add_parser("set", help="下发并保持模拟定位")
-    p.add_argument("latitude", type=float, help="纬度（支持 \"纬度,经度\" 逗号分隔）")
+    p.add_argument("latitude", type=float, help='纬度（支持 "纬度,经度" 逗号分隔）')
     p.add_argument("longitude", type=float, help="经度")
     p.add_argument(
         "--source",
         default="gcj02",
         choices=SUPPORTED_SYSTEMS,
         help="输入坐标所属坐标系，默认 gcj02（高德、腾讯、Apple 地图中国区）",
+    )
+    p.add_argument(
+        "--lnglat",
+        action="store_true",
+        help="按「经度,纬度」顺序解析输入（适配高德/百度坐标拾取器复制格式）",
     )
     p.add_argument("--skip-check", action="store_true", help="跳过环境自检")
     add_udid(p)
@@ -389,9 +482,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_clear)
 
     p = sub.add_parser("convert", help="仅做坐标系转换，不连接设备")
-    p.add_argument("latitude", type=float, help="纬度（支持 \"纬度,经度\" 逗号分隔）")
+    p.add_argument("latitude", type=float, help='纬度（支持 "纬度,经度" 逗号分隔）')
     p.add_argument("longitude", type=float, help="经度")
     p.add_argument("--source", default="gcj02", choices=SUPPORTED_SYSTEMS)
+    p.add_argument(
+        "--lnglat",
+        action="store_true",
+        help="按「经度,纬度」顺序解析输入（适配高德/百度坐标拾取器复制格式）",
+    )
     p.set_defaults(func=cmd_convert)
 
     p = sub.add_parser("enable-devmode", help="尝试启用开发者模式")

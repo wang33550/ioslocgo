@@ -11,18 +11,37 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
+import platform
+import re
 import shutil
 import subprocess
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 
-__all__ = ["CheckResult", "Status", "run_all_checks", "APPLE_SERVICE_NAME"]
+from . import __version__
+
+__all__ = [
+    "APPLE_SERVICE_NAME",
+    "CheckResult",
+    "DeviceInfo",
+    "Status",
+    "check_ddi",
+    "collect_env_summary",
+    "list_connected_devices",
+    "redact_results",
+    "run_all_checks",
+]
 
 APPLE_SERVICE_NAME = "Apple Mobile Device Service"
 
 # 子进程统一超时，避免 usbmuxd 无响应时卡死
 _TIMEOUT = 30
+# 匹配常见 Apple UDID（含 8-16 带连字符新格式，以及 24~40 位十六进制旧格式）
+_UDID_RE = re.compile(
+    r"\b(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{16}|[0-9a-fA-F]{24,40})\b"
+)
 
 
 class Status(Enum):
@@ -53,6 +72,16 @@ class CheckResult:
     @property
     def ok(self) -> bool:
         return self.status is not Status.FAIL
+
+
+@dataclass(frozen=True)
+class DeviceInfo:
+    """已连接 USB 设备摘要。"""
+
+    udid: str
+    name: str
+    product: str
+    version: str
 
 
 def _run(cmd: list[str]) -> tuple[int, str]:
@@ -103,6 +132,32 @@ def check_apple_service() -> CheckResult:
         "以管理员身份执行：net start \"Apple Mobile Device Service\"\n"
         "  或按 Win+R 输入 services.msc，找到该服务后右键启动。",
     )
+
+
+async def list_connected_devices() -> list[DeviceInfo]:
+    """列举当前通过 USB 连接的 iOS 设备列表。"""
+    from pymobiledevice3.lockdown import create_using_usbmux
+    from pymobiledevice3.usbmux import list_devices
+
+    devices = await list_devices()
+    result: list[DeviceInfo] = []
+    for dev in devices:
+        try:
+            async with await create_using_usbmux(serial=dev.serial) as lockdown:
+                short = lockdown.short_info
+                result.append(
+                    DeviceInfo(
+                        udid=dev.serial,
+                        name=short.get("DeviceName", "?"),
+                        product=short.get("ProductType", "?"),
+                        version=short.get("ProductVersion", "?"),
+                    )
+                )
+        except Exception:
+            result.append(
+                DeviceInfo(udid=dev.serial, name="?", product="?", version="?")
+            )
+    return result
 
 
 async def check_device(serial: str | None = None) -> tuple[CheckResult, dict | None]:
@@ -184,14 +239,36 @@ async def check_device(serial: str | None = None) -> tuple[CheckResult, dict | N
             None,
         )
 
+    try:
+        major = int(str(info["version"]).split(".")[0])
+    except ValueError:
+        major = 17
+    if major < 17:
+        return (
+            CheckResult(
+                name,
+                Status.FAIL,
+                f"{info['name']} / {info['product']} / iOS {info['version']}（版本低于 iOS 17）",
+                "本工具依赖 iOS 17+ 的 RemoteXPC / DVT 模拟定位通道。\n"
+                "  iOS 16 及以下请使用：pymobiledevice3 developer simulate-location set",
+            ),
+            None,
+        )
+
     extra = ""
+    hint = ""
     if serial is None and len(devices) > 1:
-        extra = f"，共 {len(devices)} 台，使用第一台（可用 --udid 指定）"
+        extra = f"，共 {len(devices)} 台，使用第一台"
+        udid_lines = "\n".join(f"  - {d.serial}" for d in devices)
+        hint = (
+            f"检测到多台设备，可用 ioslocgo devices 查看详情并通过 --udid 指定：\n{udid_lines}"
+        )
     return (
         CheckResult(
             name,
             Status.OK,
             f"{info['name']} / {info['product']} / iOS {info['version']}{extra}",
+            hint,
         ),
         info,
     )
@@ -245,6 +322,49 @@ async def check_developer_mode(
     )
 
 
+async def check_ddi(
+    version: str | None = None, serial: str | None = None
+) -> CheckResult:
+    """检查设备是否已挂载开发者镜像（Developer Disk Image）。"""
+    del version  # 保留统一参数签名，具体镜像类型由设备实际属性决定
+    name = "开发者镜像"
+    try:
+        from pymobiledevice3.lockdown import create_using_usbmux
+        from pymobiledevice3.services.mobile_image_mounter import (
+            MobileImageMounterService,
+            image_type_for_device,
+        )
+    except ImportError as exc:
+        return CheckResult(
+            name,
+            Status.SKIP,
+            f"无法导入镜像检查模块：{exc.name or exc}",
+        )
+
+    try:
+        async with await create_using_usbmux(serial=serial) as lockdown:
+            image_type = image_type_for_device(lockdown)
+            async with MobileImageMounterService(lockdown) as mounter:
+                mounted = await mounter.is_image_mounted(image_type)
+    except Exception as exc:
+        return CheckResult(
+            name,
+            Status.FAIL,
+            f"查询失败：{exc}",
+            "确认设备已解锁并已开启开发者模式。",
+        )
+
+    if mounted:
+        return CheckResult(name, Status.OK, "已挂载")
+    return CheckResult(
+        name,
+        Status.FAIL,
+        "未挂载",
+        "执行：ioslocgo mount\n"
+        "  设备重启后开发者镜像会卸载，需重新挂载；首次挂载需联网下载镜像。",
+    )
+
+
 async def run_all_checks_async(serial: str | None = None) -> list[CheckResult]:
     """按依赖顺序执行全部检查。
 
@@ -258,19 +378,57 @@ async def run_all_checks_async(serial: str | None = None) -> list[CheckResult]:
     if not service.ok:
         results.append(CheckResult("设备连接", Status.SKIP, skipped))
         results.append(CheckResult("开发者模式", Status.SKIP, skipped))
+        results.append(CheckResult("开发者镜像", Status.SKIP, skipped))
         return results
 
     device, info = await check_device(serial=serial)
     results.append(device)
     if not device.ok:
         results.append(CheckResult("开发者模式", Status.SKIP, skipped))
+        results.append(CheckResult("开发者镜像", Status.SKIP, skipped))
         return results
 
     target_serial = info["udid"] if info else serial
-    results.append(
-        await check_developer_mode(info["version"] if info else None, serial=target_serial)
-    )
+    version = info["version"] if info else None
+    devmode = await check_developer_mode(version, serial=target_serial)
+    results.append(devmode)
+    if not devmode.ok:
+        results.append(CheckResult("开发者镜像", Status.SKIP, skipped))
+        return results
+
+    results.append(await check_ddi(version, serial=target_serial))
     return results
+
+
+def _redact_text(text: str) -> str:
+    return _UDID_RE.sub("<UDID>", text)
+
+
+def redact_results(results: list[CheckResult]) -> list[CheckResult]:
+    """对自检结果脱敏，隐藏设备名称与 UDID，便于安全提交 Issue。"""
+    redacted: list[CheckResult] = []
+    for item in results:
+        detail = _redact_text(item.detail)
+        hint = _redact_text(item.hint)
+        if item.name == "设备连接" and " / " in detail:
+            _, rest = detail.split(" / ", 1)
+            detail = f"<已隐藏> / {rest}"
+        redacted.append(replace(item, detail=detail, hint=hint))
+    return redacted
+
+
+def collect_env_summary() -> dict[str, str]:
+    """收集用于问题排查的脱敏环境摘要。"""
+    try:
+        pmd3_ver = importlib.metadata.version("pymobiledevice3")
+    except importlib.metadata.PackageNotFoundError:
+        pmd3_ver = "未安装"
+    return {
+        "ioslocgo": __version__,
+        "python": platform.python_version(),
+        "os": f"{platform.system()} {platform.release()}",
+        "pymobiledevice3": pmd3_ver,
+    }
 
 
 def run_all_checks(serial: str | None = None) -> list[CheckResult]:

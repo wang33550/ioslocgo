@@ -12,6 +12,7 @@ import pytest
 
 from ioslocgo import cli
 from ioslocgo.cli import build_parser, main
+from ioslocgo.preflight import CheckResult, DeviceInfo, Status
 from ioslocgo.tunnel import TunnelError
 
 
@@ -76,6 +77,26 @@ class TestParser:
         assert args.skip_check is True
         assert args.udid == "00001111-000A1111A1A11A1E"
 
+    def test_lnglat_flag_on_set_and_convert(self) -> None:
+        args_c = build_parser().parse_args(
+            ["convert", "--lnglat", "120.151450,30.259150"]
+        )
+        assert args_c.lnglat is True
+        assert args_c.latitude == pytest.approx(120.15145)
+        assert args_c.longitude == pytest.approx(30.25915)
+
+        args_s = build_parser().parse_args(
+            ["set", "120.151450,30.259150", "--lnglat"]
+        )
+        assert args_s.lnglat is True
+
+    def test_doctor_redact_and_devices_mount_subcommands(self) -> None:
+        args_doc = build_parser().parse_args(["doctor", "--redact"])
+        assert args_doc.redact is True
+        assert build_parser().parse_args(["devices"]).command == "devices"
+        args_mount = build_parser().parse_args(["mount", "--udid", "UDID-1"])
+        assert args_mount.udid == "UDID-1"
+
 
 class TestConvertCommand:
     def test_prints_offset_for_gcj02(self, capsys: pytest.CaptureFixture) -> None:
@@ -84,13 +105,23 @@ class TestConvertCommand:
         assert "WGS-84" in out
         assert "偏移" in out
 
+    def test_lnglat_swaps_order_before_convert(
+        self, capsys: pytest.CaptureFixture
+    ) -> None:
+        assert main(["convert", "--lnglat", "120.151450,30.259150", "--source", "gcj02"]) == 0
+        out = capsys.readouterr().out
+        assert "30.259150, 120.151450" in out
+        assert "WGS-84" in out
+
     def test_no_offset_line_for_wgs84(self, capsys: pytest.CaptureFixture) -> None:
         assert main(["convert", "30.0", "120.0", "--source", "wgs84"]) == 0
         assert "偏移" not in capsys.readouterr().out
 
     def test_swapped_coords_return_error(self, capsys: pytest.CaptureFixture) -> None:
         assert main(["convert", "120.151450", "30.259150"]) == 1
-        assert "写反" in capsys.readouterr().err
+        err = capsys.readouterr().err
+        assert "写反" in err
+        assert "--lnglat" in err
 
 
 class TestRsdParsing:
@@ -162,3 +193,68 @@ class TestRunUntilInterrupt:
         assert "正在连接设备并建立隧道" in out
         assert "已下发模拟定位：30.0, 120.0" in out
         assert "已停止，设备恢复真实定位" in out
+
+
+class TestDoctorDevicesMountCommands:
+    def test_doctor_redact_hides_udid_and_prints_summary(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        monkeypatch.setattr(
+            cli,
+            "run_all_checks",
+            lambda serial=None: [
+                CheckResult("Apple 驱动服务", Status.OK, "运行中"),
+                CheckResult(
+                    "设备连接",
+                    Status.OK,
+                    "张三的iPhone / iPhone15,4 / iOS 27.0",
+                    "  - 00001111-000A1111A1A11A1E",
+                ),
+            ],
+        )
+        code = main(["doctor", "--redact"])
+        out = capsys.readouterr().out
+        assert code == 0
+        assert "环境摘要" in out
+        assert "张三" not in out
+        assert "<已隐藏>" in out
+        assert "00001111" not in out
+        assert "<UDID>" in out
+
+    def test_devices_prints_list(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        async def fake_list():
+            return [
+                DeviceInfo(
+                    udid="00001111-000A1111A1A11A1E",
+                    name="TestPhone",
+                    product="iPhone15,4",
+                    version="27.0",
+                )
+            ]
+
+        monkeypatch.setattr(cli, "list_connected_devices", fake_list)
+        code = main(["devices"])
+        out = capsys.readouterr().out
+        assert code == 0
+        assert "TestPhone" in out
+        assert "00001111-000A1111A1A11A1E" in out
+
+    def test_mount_command_outputs(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+    ) -> None:
+        async def fake_mount_new(_rsd, serial=None):
+            assert serial == "UDID-1"
+            return True
+
+        monkeypatch.setattr(cli, "mount_ddi", fake_mount_new)
+        assert main(["mount", "--udid", "UDID-1"]) == 0
+        assert "挂载成功" in capsys.readouterr().out
+
+        async def fake_mount_already(_rsd, serial=None):
+            return False
+
+        monkeypatch.setattr(cli, "mount_ddi", fake_mount_already)
+        assert main(["mount"]) == 0
+        assert "已挂载" in capsys.readouterr().out

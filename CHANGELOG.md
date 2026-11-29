@@ -2,6 +2,24 @@
 
 本项目遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.0] - 2026-11-30
+
+### 新增
+
+- `doctor` 新增「开发者镜像（DDI）」挂载检查，并在发现 iOS < 17 设备时给出明确版本支持提示
+- 新增 `devices` 子命令，列出当前已连接设备名称、型号、系统版本与 UDID
+- 新增 `mount` 子命令，支持一键自动下载并挂载开发者镜像
+- `doctor` 新增 `--redact` 参数，自动隐藏设备名称与 UDID 并输出脱敏环境摘要，方便一键提交 Issue
+- `set` 与 `convert` 新增 `--lnglat` 参数，直接适配高德/百度坐标拾取器的「经度,纬度」顺序
+- `hold_location` 与 `play_gpx` 接入 DTX 通道断线监听（`wait_disconnected`），拔线或隧道断开立即报错提示而非静默挂起；主动按 Ctrl+C 退出前兜底调用 `clear()`
+- `play` 播放轨迹时逐点输出当前进度，播完后提示已保持终点定位
+- 新增 GitHub Issue 表单模板（`.github/ISSUE_TEMPLATE/`）与仓库 Topics
+
+### 变更
+
+- `doctor` 在多台设备同时连接时直接列出各台设备 UDID 并引导使用 `ioslocgo devices` / `--udid`
+- 扩展 CI 上游兼容性检查以覆盖镜像挂载与断线监听相关 API
+
 ## [0.2.0] - 2026-11-29
 
 ### 新增

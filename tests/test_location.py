@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,6 +17,7 @@ from ioslocgo.location import (
     clear_location,
     hold_location,
     load_gpx_points,
+    mount_ddi,
     play_gpx,
     set_location_once,
 )
@@ -22,8 +25,10 @@ from ioslocgo.tunnel import RsdAddress, TunnelError
 
 
 class _FakeLocationSimulation:
-    def __init__(self) -> None:
+    def __init__(self, wait_disconnected=None) -> None:
         self.calls: list[tuple[str, tuple]] = []
+        if wait_disconnected is not None:
+            self._wait_disconnected = wait_disconnected
 
     async def set(self, lat: float, lng: float) -> None:
         self.calls.append(("set", (lat, lng)))
@@ -32,8 +37,10 @@ class _FakeLocationSimulation:
         self.calls.append(("clear", ()))
 
 
-def _patch_location_service(monkeypatch: pytest.MonkeyPatch):
-    sim = _FakeLocationSimulation()
+def _patch_location_service(
+    monkeypatch: pytest.MonkeyPatch, wait_disconnected=None
+):
+    sim = _FakeLocationSimulation(wait_disconnected=wait_disconnected)
     seen_args: list[tuple[RsdAddress | None, str | None]] = []
 
     @contextlib.asynccontextmanager
@@ -46,7 +53,9 @@ def _patch_location_service(monkeypatch: pytest.MonkeyPatch):
 
 
 class TestHoldAndClear:
-    def test_hold_calls_on_ready_after_set(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_hold_calls_on_ready_after_set_and_clears_on_stop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         sim, seen_args = _patch_location_service(monkeypatch)
         stop = asyncio.Event()
         events: list[str] = []
@@ -67,8 +76,32 @@ class TestHoldAndClear:
             )
         )
         assert seen_args == [(None, "UDID-1")]
-        assert sim.calls == [("set", (30.25, 120.15))]
+        assert sim.calls == [("set", (30.25, 120.15)), ("clear", ())]
         assert events == ["ready"]
+
+    def test_hold_raises_tunnel_error_on_disconnect(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        disc_event = asyncio.Event()
+
+        async def wait_disc() -> None:
+            await disc_event.wait()
+
+        sim, _ = _patch_location_service(monkeypatch, wait_disconnected=wait_disc)
+
+        async def runner() -> None:
+            stop = asyncio.Event()
+            with pytest.raises(TunnelError, match="断开"):
+                await hold_location(
+                    None,
+                    30.25,
+                    120.15,
+                    stop=stop,
+                    on_ready=disc_event.set,
+                )
+
+        asyncio.run(runner())
+        assert sim.calls == [("set", (30.25, 120.15))]
 
     def test_set_once_and_clear(self, monkeypatch: pytest.MonkeyPatch) -> None:
         sim, seen_args = _patch_location_service(monkeypatch)
@@ -151,9 +184,18 @@ class TestPlayGpx:
         )
         stop = asyncio.Event()
 
+        progress: list[tuple[int, int, float, float]] = []
+
         async def runner() -> None:
             task = asyncio.create_task(
-                play_gpx(None, gpx, disable_sleep=True, stop=stop, source="gcj02")
+                play_gpx(
+                    None,
+                    gpx,
+                    disable_sleep=True,
+                    stop=stop,
+                    source="gcj02",
+                    on_progress=lambda i, n, lat, lng: progress.append((i, n, lat, lng)),
+                )
             )
             while len(sim.calls) < 2:
                 await asyncio.sleep(0.01)
@@ -166,6 +208,28 @@ class TestPlayGpx:
         exp1 = gcj02_to_wgs84(30.26015, 120.15245)
         assert sim.calls[0][1] == pytest.approx(exp0)
         assert sim.calls[1][1] == pytest.approx(exp1)
+        assert sim.calls[2] == ("clear", ())
+        assert [(p[0], p[1]) for p in progress] == [(1, 2), (2, 2)]
+
+    def test_play_raises_tunnel_error_on_disconnect_during_sleep(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        disc = asyncio.Event()
+
+        async def wait_disc() -> None:
+            await disc.wait()
+
+        _patch_location_service(monkeypatch, wait_disconnected=wait_disc)
+        gpx = tmp_path / "slow.gpx"
+        gpx.write_text(
+            "<gpx><trk><trkseg>"
+            '<trkpt lat="30.0" lon="120.0"><time>2026-09-30T10:00:00Z</time></trkpt>'
+            '<trkpt lat="30.1" lon="120.1"><time>2026-09-30T11:00:00Z</time></trkpt>'
+            "</trkseg></trk></gpx>",
+            encoding="utf-8",
+        )
+        with pytest.raises(TunnelError, match="断开"):
+            asyncio.run(play_gpx(None, gpx, on_ready=disc.set))
 
     def test_stop_interrupts_long_sleep_promptly(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -195,7 +259,7 @@ class TestPlayGpx:
 
         asyncio.run(runner())
         assert ready_hits == ["ok"]
-        assert len(sim.calls) == 1
+        assert [c[0] for c in sim.calls] == ["set", "clear"]
 
     def test_randomness_validation_and_non_negative_delay(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -223,4 +287,63 @@ class TestPlayGpx:
             await task
 
         asyncio.run(runner())
-        assert len(sim.calls) == 2
+        assert [c[0] for c in sim.calls] == ["set", "set", "clear"]
+
+
+class TestMountDdi:
+    def _patch_mount(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        *,
+        exc: Exception | None = None,
+    ) -> list[tuple[object, str | None]]:
+        class FakeAlreadyMountedError(Exception):
+            pass
+
+        calls: list[tuple[object, str | None]] = []
+
+        @contextlib.asynccontextmanager
+        async def fake_rsd(rsd: RsdAddress | None, serial: str | None = None):
+            calls.append(("rsd", serial))
+            yield object()
+
+        async def fake_auto_mount(service: object) -> None:
+            calls.append((service, None))
+            if exc is not None:
+                if exc.__class__.__name__ == "AlreadyMountedMarker":
+                    raise FakeAlreadyMountedError()
+                raise exc
+
+        monkeypatch.setattr(location, "_rsd_session", fake_rsd)
+        monkeypatch.setitem(
+            sys.modules,
+            "pymobiledevice3.exceptions",
+            SimpleNamespace(AlreadyMountedError=FakeAlreadyMountedError),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "pymobiledevice3.services.mobile_image_mounter",
+            SimpleNamespace(auto_mount=fake_auto_mount),
+        )
+        return calls
+
+    def test_mount_success_returns_true(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls = self._patch_mount(monkeypatch)
+        assert asyncio.run(mount_ddi(None, serial="UDID-X")) is True
+        assert calls[0] == ("rsd", "UDID-X")
+
+    def test_mount_already_mounted_returns_false(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        class AlreadyMountedMarker(Exception):
+            pass
+
+        self._patch_mount(monkeypatch, exc=AlreadyMountedMarker())
+        assert asyncio.run(mount_ddi(None)) is False
+
+    def test_mount_failure_raises_tunnel_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        self._patch_mount(monkeypatch, exc=RuntimeError("network unreachable"))
+        with pytest.raises(TunnelError, match="挂载开发者镜像失败"):
+            asyncio.run(mount_ddi(None))

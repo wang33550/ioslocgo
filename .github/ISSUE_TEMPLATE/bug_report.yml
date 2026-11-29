@@ -1,0 +1,33 @@
+name: 问题反馈（Bug / 环境报错）
+description: 遇到运行错误、驱动连接失败或坐标偏移问题时使用
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！提交前请先运行一次 `ioslocgo doctor --redact`（该命令会自动隐藏设备名称与 UDID）。
+        **切勿在公开 Issue 中粘贴真实设备 UDID、序列号或个人真实定位坐标。**
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述
+      description: 简述你遇到了什么现象，以及期望的行为。
+    validations:
+      required: true
+  - type: input
+    id: command
+    attributes:
+      label: 复现命令
+      description: 如有坐标，请替换为公开地标或占位数值。
+      placeholder: "ioslocgo set 30.259150,120.151450 --source gcj02"
+    validations:
+      required: true
+  - type: textarea
+    id: doctor_output
+    attributes:
+      label: 环境自检输出（ioslocgo doctor --redact）
+      description: 请粘贴 `ioslocgo doctor --redact` 的完整输出与错误提示。
+      render: text
+    validations:
+      required: true
