@@ -1,5 +1,9 @@
 # ioslocgo
 
+[![PyPI](https://img.shields.io/pypi/v/ioslocgo.svg)](https://pypi.org/project/ioslocgo/)
+[![CI](https://github.com/wang33550/ioslocgo/actions/workflows/ci.yml/badge.svg)](https://github.com/wang33550/ioslocgo/actions/workflows/ci.yml)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+
 iOS 模拟定位命令行工具，通过 Apple 官方调试通道（DVT）下发坐标。**无需越狱**，在 Windows / macOS / Linux 上均可使用。
 
 相比直接使用 [pymobiledevice3](https://github.com/doronz88/pymobiledevice3)，本工具补齐了三件实际使用中最费时间的事：
@@ -23,16 +27,23 @@ iOS 模拟定位命令行工具，通过 Apple 官方调试通道（DVT）下发
 
 ## 安装
 
-需要 Python 3.10 以上。目前通过 GitHub 仓库安装：
+需要 Python 3.10 以上，直接通过 PyPI 安装：
 
 ```bash
-pip install -U pymobiledevice3
-pip install "git+https://github.com/wang33550/ioslocgo.git"
+pip install ioslocgo
 ```
 
-或克隆源码后以可编辑模式安装：
+如果已安装 `uv`，也可以免安装直接运行：
 
 ```bash
+uvx ioslocgo doctor
+```
+
+或从 GitHub / 源码安装：
+
+```bash
+pip install "git+https://github.com/wang33550/ioslocgo.git"
+# 或克隆后可编辑安装：
 git clone https://github.com/wang33550/ioslocgo
 cd ioslocgo
 pip install -e .
